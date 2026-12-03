@@ -47,8 +47,16 @@ pub struct Bbr {
     min_rtt: Duration,
     /// When `min_rtt` was last taken; it expires 10 s later (quiche's `min_rtt_timestamp_`).
     min_rtt_timestamp: Option<Instant>,
-    /// Set by an ACK that found `min_rtt` expired; ProbeRtt is entered on it.
-    min_rtt_expired: bool,
+    /// The smallest round trip (`now - sent`) of the ACK batch being processed, quiche's
+    /// `sample_min_rtt`; the end of the batch takes it into `min_rtt`. A client's Initial
+    /// answered by a Retry is acked outside a batch: its round trip, a real one, joins the
+    /// next batch.
+    batch_min_rtt: Option<Duration>,
+    /// The last ACK batch left nothing in flight while the connection was app-limited: it
+    /// is idle, and the next packet sent restarts it.
+    quiescent: bool,
+    /// The connection has sent again after being idle, and no ACK batch has given a round
+    /// trip since (quiche's `exiting_quiescence_`).
     exiting_quiescence: bool,
     pacing_rate: u64,
     max_acked_packet_number: u64,
@@ -90,7 +98,8 @@ impl Bbr {
             exit_probe_rtt_at: None,
             min_rtt: Default::default(),
             min_rtt_timestamp: None,
-            min_rtt_expired: false,
+            batch_min_rtt: None,
+            quiescent: false,
             exiting_quiescence: false,
             pacing_rate: 0,
             max_acked_packet_number: 0,
@@ -223,14 +232,41 @@ impl Bbr {
                 .is_some_and(|taken| now.saturating_duration_since(taken) > K_MIN_RTT_EXPIRY)
     }
 
+    /// quiche's `MaybeUpdateMinRtt`, at the end of an ACK batch:
+    /// the batch's smallest round trip replaces `min_rtt` when it is lower, when there is
+    /// none yet, or when `min_rtt` is more than 10 s old. Returns whether it was expired, for
+    /// ProbeRtt to measure the path again with its queue drained.
+    ///
+    /// Except for the first round trip after the connection was idle: no queue of ours is in
+    /// it, so an expired `min_rtt` is simply taken again, even from an app-limited batch,
+    /// without ProbeRtt (quiche skips ProbeRtt when `exiting_quiescence_`). Otherwise the
+    /// first large response on a connection idle for 10 s began with a ProbeRtt.
+    ///
+    /// The sample is the batch's own, not the `RttEstimator`'s minimum: that is the lowest
+    /// over the whole connection, so an expired `min_rtt` went back to the same value however
+    /// the path changed, and before the first ACK it is the 333 ms `initial_rtt` guess (the
+    /// connection updates it after the congestion controller has seen the ACK).
+    fn update_min_rtt(&mut self, now: Instant, app_limited: bool) -> bool {
+        let Some(sample) = self.batch_min_rtt.take() else {
+            return false;
+        };
+        let restarted = std::mem::take(&mut self.exiting_quiescence);
+        let expired = self.is_min_rtt_expired(now, app_limited && !restarted);
+        if expired || self.min_rtt_timestamp.is_none() || self.min_rtt > sample {
+            self.min_rtt = sample;
+            self.min_rtt_timestamp = Some(now);
+        }
+        expired && !restarted
+    }
+
     fn maybe_enter_or_exit_probe_rtt(
         &mut self,
         now: Instant,
         is_round_start: bool,
         bytes_in_flight: u64,
+        min_rtt_expired: bool,
     ) {
-        let min_rtt_expired = std::mem::take(&mut self.min_rtt_expired);
-        if min_rtt_expired && !self.exiting_quiescence && self.mode != Mode::ProbeRtt {
+        if min_rtt_expired && self.mode != Mode::ProbeRtt {
             self.mode = Mode::ProbeRtt;
             self.pacing_gain = 1.0;
             // Do not decide on the time to exit ProbeRtt until the
@@ -260,8 +296,6 @@ impl Bbr {
                 Some(_) => {}
             }
         }
-
-        self.exiting_quiescence = false;
     }
 
     fn get_target_cwnd(&self, gain: f32) -> u64 {
@@ -398,6 +432,9 @@ impl Controller for Bbr {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
         self.max_sent_packet_number = last_packet_number;
         self.max_bandwidth.on_sent(now, bytes);
+        if std::mem::take(&mut self.quiescent) {
+            self.exiting_quiescence = true;
+        }
     }
 
     fn on_ack(
@@ -406,17 +443,13 @@ impl Controller for Bbr {
         sent: Instant,
         bytes: u64,
         app_limited: bool,
-        rtt: &RttEstimator,
+        _rtt: &RttEstimator,
     ) {
         self.max_bandwidth
             .on_ack(now, sent, bytes, self.round_count, app_limited);
         self.acked_bytes += bytes;
-        let expired = self.is_min_rtt_expired(now, app_limited);
-        if expired || self.min_rtt_timestamp.is_none() || self.min_rtt > rtt.min() {
-            self.min_rtt = rtt.min();
-            self.min_rtt_timestamp = Some(now);
-        }
-        self.min_rtt_expired |= expired;
+        let sample = now.saturating_duration_since(sent);
+        self.batch_min_rtt = Some(self.batch_min_rtt.map_or(sample, |min| min.min(sample)));
     }
 
     fn on_end_acks(
@@ -426,6 +459,7 @@ impl Controller for Bbr {
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
     ) {
+        let min_rtt_expired = self.update_min_rtt(now, app_limited);
         let bytes_acked = self.max_bandwidth.bytes_acked_this_window();
         let excess_acked = self.ack_aggregation.update_ack_aggregation_bytes(
             bytes_acked,
@@ -460,7 +494,7 @@ impl Controller for Bbr {
 
         self.maybe_exit_startup_or_drain(now, in_flight);
 
-        self.maybe_enter_or_exit_probe_rtt(now, is_round_start, in_flight);
+        self.maybe_enter_or_exit_probe_rtt(now, is_round_start, in_flight, min_rtt_expired);
 
         // After the model is updated, recalculate the pacing rate and congestion window.
         self.calculate_pacing_rate();
@@ -469,6 +503,7 @@ impl Controller for Bbr {
 
         self.prev_in_flight_count = in_flight;
         self.loss_state.reset();
+        self.quiescent = in_flight == 0 && app_limited;
     }
 
     fn on_congestion_event(
@@ -657,7 +692,10 @@ const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
 // Do not allow initial congestion window to be greater than 200 packets.
 const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
 
-const PROBE_RTT_BASED_ON_BDP: bool = true;
+// ProbeRtt holds 4 packets in flight, as quiche and Linux BBRv1 do. At 0.75 x BDP it did not
+// empty a standing queue, and the min RTT taken when the old one expired kept that queue in
+// it: on a bottleneck the min RTT ratcheted up at every ProbeRtt.
+const PROBE_RTT_BASED_ON_BDP: bool = false;
 // How long a min RTT sample stands before ProbeRtt measures it again.
 const K_MIN_RTT_EXPIRY: Duration = Duration::from_secs(10);
 const DRAIN_TO_TARGET: bool = true;
