@@ -324,7 +324,7 @@ impl Bbr {
         // time.
         if self.is_at_full_bandwidth {
             self.cwnd = target_window.min(self.cwnd + bytes_acked);
-        } else if (self.cwnd_gain < target_window as f32) || (self.acked_bytes < self.init_cwnd) {
+        } else if self.cwnd < target_window || self.acked_bytes < self.init_cwnd {
             // If the connection is not yet out of startup phase, do not decrease
             // the window.
             self.cwnd += bytes_acked;
@@ -392,9 +392,11 @@ impl Bbr {
 }
 
 impl Controller for Bbr {
-    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+    fn on_sent(&mut self, now: Instant, _bytes: u64, last_packet_number: u64) {
         self.max_sent_packet_number = last_packet_number;
-        self.max_bandwidth.on_sent(now, bytes);
+        // What ProbeRtt's small window delivers says nothing about the path's bandwidth: their
+        // samples count as app-limited, as in quiche and Linux.
+        self.max_bandwidth.on_sent(now, self.mode == Mode::ProbeRtt);
     }
 
     fn on_ack(
@@ -405,8 +407,7 @@ impl Controller for Bbr {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
-        self.max_bandwidth
-            .on_ack(now, sent, bytes, self.round_count, app_limited);
+        self.max_bandwidth.on_ack(now, sent, bytes);
         self.acked_bytes += bytes;
         if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
             self.min_rtt = rtt.min();
@@ -427,7 +428,8 @@ impl Controller for Bbr {
             self.round_count,
             self.max_bandwidth.get_estimate(),
         );
-        self.max_bandwidth.end_acks(self.round_count, app_limited);
+        self.max_bandwidth
+            .end_acks(now, self.round_count, app_limited, self.min_rtt, in_flight);
         if let Some(largest_acked_packet) = largest_packet_num_acked {
             self.max_acked_packet_number = largest_acked_packet;
         }
@@ -663,15 +665,13 @@ mod tests {
         let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
         assert_eq!(bbr.metrics().bandwidth_estimate, None);
 
+        // 12 kB acked 100 ms after it was sent: 120 kB/s.
         let start = Instant::now();
-        let interval = Duration::from_millis(10);
-        bbr.max_bandwidth.on_sent(start, 1200);
-        bbr.max_bandwidth.on_sent(start + interval, 1200);
+        let rtt = Duration::from_millis(100);
+        bbr.max_bandwidth.on_sent(start, false);
+        bbr.max_bandwidth.on_ack(start + rtt, start, 12_000);
         bbr.max_bandwidth
-            .on_ack(start + interval * 2, start, 1200, 0, false);
-        bbr.max_bandwidth.on_sent(start + interval * 2, 1200);
-        bbr.max_bandwidth
-            .on_ack(start + interval * 3, start + interval, 1200, 0, false);
+            .end_acks(start + rtt, 1, false, Duration::ZERO, 0);
 
         assert_eq!(bbr.metrics().bandwidth_estimate, Some(960_000));
     }
