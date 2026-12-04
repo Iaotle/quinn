@@ -289,20 +289,31 @@ impl Bbr {
     /// Startup, whose estimate is still rising, or in ProbeRtt. ProbeRtt then empties the
     /// queue, so the new min RTT holds none of BBR's own; when the round trip rose because
     /// the bandwidth fell, it drains the queue the estimate built.
+    ///
+    /// A rise to less than about 4.4 x the old round trip is not caught: BBR's window, 2 x BDP
+    /// and the ack height, takes nearly 3 x the old round trip to cross the path, and the
+    /// check allows 1.5 x that. Such a rise leaves the window less short of the new BDP (a
+    /// 3.5-4.3 x rise delivered 0.64-0.82 of the bandwidth in a simulation), and the old min
+    /// RTT expires as before.
+    ///
+    /// Not handled: another flow's queue on the bottleneck raises the round trip just as a
+    /// new route does, and ProbeRtt cannot empty it, so the min RTT takes that queue in. A
+    /// min RTT that expires after 10 s does the same, a few seconds later.
     fn has_round_trip_risen(&mut self, now: Instant) -> bool {
+        let round_app_limited = std::mem::take(&mut self.round_app_limited);
+        let round_max_in_flight = std::mem::take(&mut self.round_max_in_flight);
+        // Every round trip ends with an ACK, which gives a sample.
         let Some(round_min_rtt) = self.round_min_rtt.take() else {
             return false;
         };
         let bw = self.max_bandwidth.get_estimate();
         let in_flight_time = match bw {
             0 => Duration::ZERO,
-            bw => Duration::from_secs_f64(self.round_max_in_flight as f64 / bw as f64),
+            bw => Duration::from_secs_f64(round_max_in_flight as f64 / bw as f64),
         };
         let risen = matches!(self.mode, Mode::Drain | Mode::ProbeBw)
-            && !self.round_app_limited
+            && !round_app_limited
             && round_min_rtt > self.min_rtt.max(in_flight_time) * 3 / 2;
-        self.round_app_limited = false;
-        self.round_max_in_flight = 0;
         if !risen {
             self.rounds_above_min_rtt = 0;
             return false;
