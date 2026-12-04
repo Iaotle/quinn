@@ -67,6 +67,8 @@ pub struct Bbr {
     round_count: u64,
     bw_at_last_round: u64,
     round_wo_bw_gain: u64,
+    /// The connection was app-limited at the last ACK batch.
+    app_limited: bool,
     ack_aggregation: AckAggregationState,
     random_number_generator: Pcg32,
 }
@@ -110,6 +112,7 @@ impl Bbr {
             round_count: 0,
             bw_at_last_round: 0,
             round_wo_bw_gain: 0,
+            app_limited: false,
             ack_aggregation: AckAggregationState::default(),
             random_number_generator: Pcg32::from_rng(&mut rand::rng()),
         }
@@ -442,9 +445,13 @@ impl Bbr {
 impl Controller for Bbr {
     fn on_sent(&mut self, now: Instant, _bytes: u64, last_packet_number: u64) {
         self.max_sent_packet_number = last_packet_number;
-        // What ProbeRtt's small window delivers says nothing about the path's bandwidth: their
-        // samples count as app-limited, as in quiche and Linux.
-        self.max_bandwidth.on_sent(now, self.mode == Mode::ProbeRtt);
+        // What ProbeRtt's small window delivers says nothing about the path's bandwidth, nor
+        // does what a packet sent while the connection had nothing more to send delivers: their
+        // samples count as app-limited, as in quiche and Linux, which mark each packet at send.
+        // quinn tells the controller whether it is app-limited only with an ACK, so a packet
+        // takes the last ACK batch's answer.
+        self.max_bandwidth
+            .on_sent(now, self.mode == Mode::ProbeRtt || self.app_limited);
         if std::mem::take(&mut self.quiescent) {
             self.exiting_quiescence = true;
         }
@@ -480,7 +487,8 @@ impl Controller for Bbr {
             self.max_bandwidth.get_estimate(),
         );
         self.max_bandwidth
-            .end_acks(now, self.round_count, app_limited, self.min_rtt, in_flight);
+            .end_acks(now, self.round_count, app_limited, in_flight);
+        self.app_limited = app_limited;
         if let Some(largest_acked_packet) = largest_packet_num_acked {
             self.max_acked_packet_number = largest_acked_packet;
         }
@@ -708,3 +716,46 @@ const PROBE_RTT_BASED_ON_BDP: bool = false;
 // How long a min RTT sample stands before ProbeRtt measures it again.
 const K_MIN_RTT_EXPIRY: Duration = Duration::from_secs(10);
 const DRAIN_TO_TARGET: bool = true;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_trickle_acked_once_the_window_is_full_does_not_lower_the_estimate() {
+        // 1 MB/s for 2 s, then a packet every 20 ms while the connection is app-limited, and
+        // from 4 s a window full of data (not sent here): the trickle's last packets are acked
+        // while the connection is not app-limited. Their 50 kB/s must not replace the 1 MB/s,
+        // which is 20 round trips old by then.
+        const RTT: Duration = Duration::from_millis(100);
+        let start = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let mut rtt = RttEstimator::new(RTT);
+        let mut in_flight = std::collections::VecDeque::<(Duration, u64)>::new();
+        let (mut pn, mut next) = (0, Duration::ZERO);
+        for step in 0..=42_000 {
+            let t = Duration::from_micros(step * 100);
+            let app_limited = (Duration::from_secs(2)..Duration::from_secs(4)).contains(&t);
+            // The receiver acks every second packet.
+            while in_flight.len() >= 2 && in_flight[1].0 + RTT <= t {
+                let now = start + in_flight[1].0 + RTT;
+                let mut largest = 0;
+                for (sent, n) in in_flight.drain(..2) {
+                    rtt.update(Duration::ZERO, now - (start + sent));
+                    bbr.on_ack(now, start + sent, 1000, app_limited, &rtt);
+                    largest = n;
+                }
+                let bytes = in_flight.len() as u64 * 1000;
+                bbr.on_end_acks(now, bytes, app_limited, Some(largest));
+            }
+            if t < Duration::from_secs(4) && t >= next {
+                bbr.on_sent(start + t, 1000, pn);
+                in_flight.push_back((t, pn));
+                pn += 1;
+                next = t + Duration::from_millis(if app_limited { 20 } else { 1 });
+            }
+        }
+        let bw = bbr.max_bandwidth.get_estimate();
+        assert!((950_000..1_050_000).contains(&bw), "{bw} B/s");
+    }
+}
