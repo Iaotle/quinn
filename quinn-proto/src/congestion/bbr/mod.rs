@@ -52,6 +52,14 @@ pub struct Bbr {
     /// answered by a Retry is acked outside a batch: its round trip, a real one, joins the
     /// next batch.
     batch_min_rtt: Option<Duration>,
+    /// The smallest round trip of the round trip in progress.
+    round_min_rtt: Option<Duration>,
+    /// The most bytes in flight before an ACK batch of the round trip in progress.
+    round_max_in_flight: u64,
+    /// Some ACK batch of the round trip in progress was app-limited.
+    round_app_limited: bool,
+    /// How many round trips in a row took longer than BBR's own queue explains.
+    rounds_above_min_rtt: u8,
     /// The last ACK batch left nothing in flight while the connection was app-limited: it
     /// is idle, and the next packet sent restarts it.
     quiescent: bool,
@@ -101,6 +109,10 @@ impl Bbr {
             min_rtt: Default::default(),
             min_rtt_timestamp: None,
             batch_min_rtt: None,
+            round_min_rtt: None,
+            round_max_in_flight: 0,
+            round_app_limited: false,
+            rounds_above_min_rtt: 0,
             quiescent: false,
             exiting_quiescence: false,
             pacing_rate: 0,
@@ -253,6 +265,7 @@ impl Bbr {
         let Some(sample) = self.batch_min_rtt.take() else {
             return false;
         };
+        self.round_min_rtt = Some(self.round_min_rtt.map_or(sample, |min| min.min(sample)));
         let restarted = std::mem::take(&mut self.exiting_quiescence);
         let expired = self.is_min_rtt_expired(now, app_limited && !restarted);
         if expired || self.min_rtt_timestamp.is_none() || self.min_rtt > sample {
@@ -260,6 +273,59 @@ impl Bbr {
             self.min_rtt_timestamp = Some(now);
         }
         expired && !restarted
+    }
+
+    /// At the end of a round trip: whether the path's round trip has risen, so that the min RTT
+    /// should be measured again now instead of when it expires. When the round trip rises (a
+    /// new route, say), the window, 2 x bandwidth x the old min RTT, is too small for the
+    /// path; what it delivers lowers the bandwidth estimate after 10 round trips, and that
+    /// lowers the window again, until the min RTT expires up to 10 s later.
+    ///
+    /// The round trip has risen when, for 3 round trips in a row after Startup, the smallest
+    /// of each is more than 1.5 x the larger of the min RTT and the time BBR's own bytes in
+    /// flight take to cross the path at the estimated bandwidth: no queue of its own explains
+    /// it. Drain counts: quinn paces by the window, not by BBR's pacing rate, so Drain lasts
+    /// until the first ProbeRtt. An app-limited round trip does not count, nor does one in
+    /// Startup, whose estimate is still rising, or in ProbeRtt. ProbeRtt then empties the
+    /// queue, so the new min RTT holds none of BBR's own; when the round trip rose because
+    /// the bandwidth fell, it drains the queue the estimate built.
+    ///
+    /// A rise to less than about 4.4 x the old round trip is not caught: BBR's window, 2 x BDP
+    /// and the ack height, takes nearly 3 x the old round trip to cross the path, and the
+    /// check allows 1.5 x that. Such a rise leaves the window less short of the new BDP (a
+    /// 3.5-4.3 x rise delivered 0.64-0.82 of the bandwidth in a simulation), and the old min
+    /// RTT expires as before.
+    ///
+    /// Not handled: another flow's queue on the bottleneck raises the round trip just as a
+    /// new route does, and ProbeRtt cannot empty it, so the min RTT takes that queue in. A
+    /// min RTT that expires after 10 s does the same, a few seconds later.
+    fn has_round_trip_risen(&mut self, now: Instant) -> bool {
+        let round_app_limited = std::mem::take(&mut self.round_app_limited);
+        let round_max_in_flight = std::mem::take(&mut self.round_max_in_flight);
+        // Every round trip ends with an ACK, which gives a sample.
+        let Some(round_min_rtt) = self.round_min_rtt.take() else {
+            return false;
+        };
+        let bw = self.max_bandwidth.get_estimate();
+        let in_flight_time = match bw {
+            0 => Duration::ZERO,
+            bw => Duration::from_secs_f64(round_max_in_flight as f64 / bw as f64),
+        };
+        let risen = matches!(self.mode, Mode::Drain | Mode::ProbeBw)
+            && !round_app_limited
+            && round_min_rtt > self.min_rtt.max(in_flight_time) * 3 / 2;
+        if !risen {
+            self.rounds_above_min_rtt = 0;
+            return false;
+        }
+        self.rounds_above_min_rtt += 1;
+        if self.rounds_above_min_rtt < K_ROUNDS_ABOVE_MIN_RTT {
+            return false;
+        }
+        self.rounds_above_min_rtt = 0;
+        self.min_rtt = round_min_rtt;
+        self.min_rtt_timestamp = Some(now);
+        true
     }
 
     fn maybe_enter_or_exit_probe_rtt(
@@ -467,7 +533,7 @@ impl Controller for Bbr {
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
     ) {
-        let min_rtt_expired = self.update_min_rtt(now, app_limited);
+        let mut min_rtt_expired = self.update_min_rtt(now, app_limited);
         let bytes_acked = self.max_bandwidth.bytes_acked_this_window();
         let excess_acked = self.ack_aggregation.update_ack_aggregation_bytes(
             bytes_acked,
@@ -490,6 +556,12 @@ impl Controller for Bbr {
                 self.current_round_trip_end_packet_number = self.max_sent_packet_number;
                 self.round_count += 1;
             }
+        }
+        // The batch that starts a round trip acks the packet that ended the last one.
+        self.round_app_limited |= app_limited;
+        self.round_max_in_flight = self.round_max_in_flight.max(in_flight + bytes_acked);
+        if is_round_start {
+            min_rtt_expired |= self.has_round_trip_risen(now);
         }
 
         self.update_recovery_state(is_round_start);
@@ -704,6 +776,8 @@ const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
 const PROBE_RTT_BASED_ON_BDP: bool = false;
 // How long a min RTT sample stands before ProbeRtt measures it again.
 const K_MIN_RTT_EXPIRY: Duration = Duration::from_secs(10);
+// How many round trips in a row above what BBR's own queue explains measure the min RTT again.
+const K_ROUNDS_ABOVE_MIN_RTT: u8 = 3;
 const DRAIN_TO_TARGET: bool = true;
 
 #[cfg(test)]
@@ -868,5 +942,83 @@ mod tests {
         }
         let bw = bbr.max_bandwidth.get_estimate();
         assert!((950_000..1_050_000).contains(&bw), "{bw} B/s");
+    }
+
+    /// A connection that always has data to send on a 1 MB/s path whose round trip is `rtt`
+    /// of the time since the start, for `secs` seconds: each second's smallest min RTT, and
+    /// how many times BBR entered ProbeRtt.
+    fn bottleneck(rtt: fn(Duration) -> Duration, secs: u64) -> (Vec<Duration>, u32) {
+        const PACKET: u64 = 1000;
+        let start = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let mut estimator = RttEstimator::new(Duration::from_millis(100));
+        // The packets in flight: when each was sent and when its ACK arrives.
+        let mut in_flight = std::collections::VecDeque::<(Instant, Instant)>::new();
+        let (mut pn, mut link_free, mut probe_rtts) = (0, start, 0);
+        let mut seconds = vec![Duration::MAX];
+        for step in 0..secs * 10_000 {
+            let now = start + Duration::from_micros(step * 100);
+            let mut acked = false;
+            while in_flight.front().is_some_and(|&(_, at)| at <= now) {
+                let (sent, _) = in_flight.pop_front().expect("one");
+                estimator.update(Duration::ZERO, now - sent);
+                bbr.on_ack(now, sent, PACKET, false, &estimator);
+                acked = true;
+            }
+            if acked {
+                // The packets are acked in the order they were sent.
+                let largest = pn - in_flight.len() as u64 - 1;
+                let was_probing = bbr.mode == Mode::ProbeRtt;
+                bbr.on_end_acks(now, in_flight.len() as u64 * PACKET, false, Some(largest));
+                probe_rtts += u32::from(!was_probing && bbr.mode == Mode::ProbeRtt);
+            }
+            while (in_flight.len() as u64 + 1) * PACKET <= bbr.window() {
+                bbr.on_sent(now, PACKET, pn);
+                // 1 ms to cross the bottleneck, behind what is queued at it.
+                link_free = link_free.max(now) + Duration::from_millis(1);
+                in_flight.push_back((now, link_free + rtt(now - start)));
+                pn += 1;
+            }
+            let second = (step / 10_000) as usize;
+            if seconds.len() <= second {
+                seconds.push(Duration::MAX);
+            }
+            if !bbr.min_rtt.is_zero() {
+                seconds[second] = seconds[second].min(bbr.min_rtt);
+            }
+        }
+        (seconds, probe_rtts)
+    }
+
+    #[test]
+    fn the_min_rtt_follows_a_round_trip_that_rises() {
+        // From 4 s in the round trip is 100 ms, not 20 ms. The window, 2 x 1 MB/s x 20 ms, is
+        // too small for it, and what it delivers lowers the estimate and so the window; the
+        // 20 ms min RTT stood until it expired 10 s after it was taken.
+        let rising =
+            |t: Duration| Duration::from_millis(if t < Duration::from_secs(4) { 20 } else { 100 });
+        let (seconds, _) = bottleneck(rising, 8);
+        assert!(
+            seconds[3] < Duration::from_millis(25),
+            "{:?} before the rise",
+            seconds[3]
+        );
+        for (s, min_rtt) in seconds.iter().enumerate().skip(5) {
+            assert!(
+                *min_rtt >= Duration::from_millis(100),
+                "{min_rtt:?} at {s} s"
+            );
+        }
+    }
+
+    #[test]
+    fn its_own_queue_does_not_make_bbr_measure_the_min_rtt_again() {
+        // A round trip that never changes: ProbeRtt when the min RTT expires, every 10 s.
+        let (seconds, probe_rtts) = bottleneck(|_| Duration::from_millis(20), 25);
+        assert!(probe_rtts <= 2, "{probe_rtts} ProbeRtts in 25 s");
+        assert!(
+            seconds.iter().all(|rtt| *rtt < Duration::from_millis(25)),
+            "{seconds:?}"
+        );
     }
 }
