@@ -41,7 +41,8 @@ struct SendState {
     first_sent_time: Instant,
     delivered_time: Instant,
     delivered: u64,
-    /// Sent in ProbeRtt, whose small window says nothing about the path's bandwidth.
+    /// Sent in ProbeRtt, or after an ACK batch that found the connection app-limited: what
+    /// it delivers says nothing about the path's bandwidth.
     app_limited: bool,
 }
 
@@ -93,14 +94,16 @@ impl BandwidthEstimation {
     }
 
     /// The end of an ACK batch: its sample goes into the max filter, unless it is
-    /// app-limited and lower than the estimate (quiche and Linux alike). A sample over less
-    /// than `min_rtt` is dropped, as Linux does: it would come from ACKs bunched together.
+    /// app-limited and lower than the estimate (quiche and Linux alike).
+    ///
+    /// Linux also drops a sample over less than the minimum RTT, for ACKs whose packet it
+    /// cannot tell from a retransmission. QUIC can, and the ack span is at least the RTT of
+    /// the batch's newest packet, so that check is left out.
     pub(crate) fn end_acks(
         &mut self,
         now: Instant,
         current_round: u64,
         app_limited: bool,
-        min_rtt: Duration,
         in_flight: u64,
     ) {
         self.acked_at_last_window = self.delivered;
@@ -110,14 +113,12 @@ impl BandwidthEstimation {
         };
         let send_span = sent.saturating_duration_since(state.first_sent_time);
         let ack_span = now.saturating_duration_since(state.delivered_time);
-        let span = send_span.max(ack_span);
-        if span < min_rtt {
-            return;
-        }
-        let Some(bandwidth) = Self::bw_from_delta(self.delivered - state.delivered, span) else {
+        let Some(bandwidth) =
+            Self::bw_from_delta(self.delivered - state.delivered, send_span.max(ack_span))
+        else {
             return;
         };
-        if !(app_limited || state.app_limited) || bandwidth > self.max_filter.get() {
+        if !(app_limited || state.app_limited) || bandwidth >= self.max_filter.get() {
             self.max_filter.update_max(current_round, bandwidth);
         }
     }
@@ -151,43 +152,138 @@ impl Display for BandwidthEstimation {
 mod tests {
     use super::*;
 
-    /// Packets of 1000 bytes, the next `gap(t)` µs after the one sent at `t`, on a 100 ms
-    /// round trip whose receiver acks every second packet; the estimate after `end` µs.
-    fn estimate(gap: impl Fn(u64) -> u64, end: u64) -> u64 {
-        const RTT: u64 = 100_000;
-        let start = Instant::now();
-        let at = |us: u64| start + Duration::from_micros(us);
-        let mut bw = BandwidthEstimation::default();
-        let mut sent = Vec::new();
-        let (mut next, mut acked) = (0, 0);
-        for t in (0..=end).step_by(100) {
-            while acked + 1 < sent.len() && sent[acked + 1] + RTT <= t {
-                let now = sent[acked + 1] + RTT;
-                bw.on_ack(at(now), at(sent[acked]), 1000);
-                bw.on_ack(at(now), at(sent[acked + 1]), 1000);
-                bw.end_acks(at(now), now / RTT, false, Duration::from_micros(RTT), 1);
-                acked += 2;
-            }
-            if t >= next {
-                bw.on_sent(at(t), false);
-                sent.push(t);
-                next = t + gap(t);
+    const RTT: u64 = 100_000;
+
+    /// Packets of 1000 bytes on a 100 ms round trip, whose receiver acks every second packet
+    /// it gets, or one packet after 25 ms. Times are in µs.
+    struct Path {
+        start: Instant,
+        bw: BandwidthEstimation,
+        /// When each packet was sent, and whether it was lost.
+        sent: Vec<(u64, bool)>,
+        /// The packets before this one have been acked or lost.
+        acked: usize,
+        t: u64,
+        next: u64,
+    }
+
+    impl Path {
+        fn new() -> Self {
+            Self {
+                start: Instant::now(),
+                bw: BandwidthEstimation::default(),
+                sent: Vec::new(),
+                acked: 0,
+                t: 0,
+                next: 0,
             }
         }
-        bw.get_estimate()
+
+        /// Until `until`, sends a packet every `gap` (none if `None`), the `n`th lost if
+        /// `lost(n)`, marked app-limited if `app_limited`; delivers and acks what arrives.
+        fn run(
+            &mut self,
+            until: u64,
+            gap: Option<u64>,
+            app_limited: bool,
+            lost: impl Fn(usize) -> bool,
+        ) {
+            let start = self.start;
+            let at = move |us: u64| start + Duration::from_micros(us);
+            for t in (self.t..=until).step_by(100) {
+                while let Some(now) = self.ack(t) {
+                    let last = self.sent.partition_point(|&(sent, _)| sent + RTT <= now);
+                    for &(sent, lost) in &self.sent[self.acked..last] {
+                        if !lost {
+                            self.bw.on_ack(at(now), at(sent), 1000);
+                        }
+                    }
+                    self.acked = last;
+                    let in_flight = (self.sent.len() - last) as u64 * 1000;
+                    self.bw.end_acks(at(now), now / RTT, false, in_flight);
+                }
+                if let Some(gap) = gap.filter(|_| t >= self.next) {
+                    self.bw.on_sent(at(t), app_limited);
+                    self.sent.push((t, lost(self.sent.len())));
+                    self.next = t + gap;
+                }
+            }
+            self.t = until;
+        }
+
+        /// When the receiver acks next, if by `t`.
+        fn ack(&self, t: u64) -> Option<u64> {
+            let mut arrived = self.sent[self.acked..]
+                .iter()
+                .filter(|&&(_, lost)| !lost)
+                .map(|&(sent, _)| sent + RTT);
+            let first = arrived.next()?;
+            let now = match arrived.next() {
+                Some(second) if second <= t => second,
+                _ => first + 25_000,
+            };
+            (now <= t).then_some(now)
+        }
     }
 
     #[test]
     fn an_ack_of_two_packets_gives_the_whole_rate() {
         // 1 MB/s. One packet's bytes over the time between ACKs gave half of it.
-        let bw = estimate(|_| 1000, 1_000_000);
+        let mut path = Path::new();
+        path.run(1_000_000, Some(1000), false, |_| false);
+        let bw = path.bw.get_estimate();
         assert!((950_000..1_050_000).contains(&bw), "{bw} B/s");
     }
 
     #[test]
     fn the_estimate_forgets_a_rate_after_ten_round_trips() {
         // 1 MB/s for 2 s, then 0.5 MB/s: 20 round trips later, the estimate is the new rate.
-        let bw = estimate(|t| if t < 2_000_000 { 1000 } else { 2000 }, 4_000_000);
+        let mut path = Path::new();
+        path.run(2_000_000, Some(1000), false, |_| false);
+        path.run(4_000_000, Some(2000), false, |_| false);
+        let bw = path.bw.get_estimate();
         assert!((475_000..525_000).contains(&bw), "{bw} B/s");
+    }
+
+    #[test]
+    fn app_limited_packets_do_not_lower_the_estimate() {
+        // 1 MB/s for 2 s, then a packet every 20 ms: 50 kB/s, unless the sender had nothing
+        // more to send.
+        for (app_limited, range) in [(true, 950_000..1_050_000), (false, 45_000..55_000)] {
+            let mut path = Path::new();
+            path.run(2_000_000, Some(1000), false, |_| false);
+            path.run(4_000_000, Some(20_000), app_limited, |_| false);
+            let bw = path.bw.get_estimate();
+            assert!(range.contains(&bw), "app-limited {app_limited}: {bw} B/s");
+        }
+    }
+
+    #[test]
+    fn a_pause_with_nothing_in_flight_is_not_counted() {
+        // One packet, a second with nothing in flight, then 100 packets at 1 MB/s. Their
+        // first round trip gives at most half the rate: (k + 1) kB over (100 + k) ms. Counting
+        // the pause, it gave a tenth of that.
+        let mut path = Path::new();
+        path.run(1_000_000, Some(10_000_000), false, |_| false);
+        path.next = 1_100_000;
+        path.run(1_199_900, Some(1000), false, |_| false);
+        path.run(1_400_000, None, false, |_| false);
+        let bw = path.bw.get_estimate();
+        assert!((450_000..550_000).contains(&bw), "{bw} B/s");
+    }
+
+    #[test]
+    fn lost_packets_leave_no_state_behind() {
+        // 1 MB/s with every tenth packet lost: 0.9 MB/s delivered, and the send states of
+        // the packets in flight, not of every packet sent.
+        let mut path = Path::new();
+        path.run(2_000_000, Some(1000), false, |n| n % 10 == 9);
+        let bw = path.bw.get_estimate();
+        assert!((850_000..950_000).contains(&bw), "{bw} B/s");
+        assert!(
+            path.bw.sent.len() <= 100,
+            "{} send states",
+            path.bw.sent.len()
+        );
     }
 }
