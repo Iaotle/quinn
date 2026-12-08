@@ -130,6 +130,17 @@ impl Bbr {
         }
     }
 
+    /// The path's minimum round trip as BBR currently takes it; zero before the first ACK.
+    pub fn min_rtt(&self) -> Duration {
+        self.min_rtt
+    }
+
+    /// The path's bandwidth as BBR currently estimates it, in bytes per second; zero before
+    /// the first sample.
+    pub fn bandwidth(&self) -> u64 {
+        self.max_bandwidth.get_estimate()
+    }
+
     fn enter_startup_mode(&mut self) {
         self.mode = Mode::Startup;
         self.pacing_gain = self.high_gain;
